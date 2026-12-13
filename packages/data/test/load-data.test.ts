@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,7 @@ import { buildBundle, DataValidationError, loadData, validateData } from "../src
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataRoot = resolve(here, "../../../data");
+const validFixtures = resolve(here, "fixtures/valid");
 
 /**
  * Assembles a real DataSet from the committed `data/` tree (T10.13 gap):
@@ -94,5 +95,86 @@ describe("loadData aggregation and containment over a temp data root", () => {
 
     const dataSet = await loadData(rootDir);
     expect(dataSet.overrides).toEqual([]);
+  });
+});
+
+/**
+ * Two files of one collection declaring the same id: each file is valid on
+ * its own, so only the loader, which sees the whole collection, can reject
+ * the second. Without this, both records reach the bundle and the engine
+ * puts the same prefixed id in the pool twice (the primary comes back as
+ * its own first fallback).
+ */
+describe("loadData rejects an id declared by two files", () => {
+  let rootDir: string;
+
+  beforeEach(async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "gentle-ai-load-data-duplicate-"));
+  });
+
+  afterEach(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+  });
+
+  async function copyFixture(fixture: string, target: string): Promise<string> {
+    const path = join(rootDir, target);
+    await mkdir(dirname(path), { recursive: true });
+    await copyFile(join(validFixtures, fixture), path);
+    return path;
+  }
+
+  it("rejects a second model file with the same id for the same subscription, naming both files", async () => {
+    const original = await copyFixture("model/model.yaml", "models/fixture-sub/fixture-model.yaml");
+    const copy = await copyFixture("model/model.yaml", "models/fixture-sub/fixture-model-copy.yaml");
+
+    await expect(loadData(rootDir)).rejects.toThrow(DataValidationError);
+    const errors = await validateData(rootDir);
+    const duplicates = errors.filter((error) => error.field === "id");
+    // The listing is sorted, so "fixture-model-copy.yaml" is read first and
+    // "fixture-model.yaml" is the one reported.
+    expect(duplicates).toEqual([
+      {
+        file: original,
+        field: "id",
+        message: `duplicate model id "fixture-model" for subscription "fixture-sub" (first declared in ${copy})`,
+      },
+    ]);
+  });
+
+  it("accepts the same model id under two different subscriptions", async () => {
+    await copyFixture("model/model.yaml", "models/fixture-sub/fixture-model.yaml");
+    const raw = await readFile(join(validFixtures, "model/model.yaml"), "utf8");
+    const otherPath = join(rootDir, "models", "other-sub", "fixture-model.yaml");
+    await mkdir(dirname(otherPath), { recursive: true });
+    await writeFile(otherPath, raw.replace(/^subscription: .*$/m, "subscription: other-sub"), "utf8");
+
+    const errors = await validateData(rootDir);
+    expect(errors.filter((error) => error.field === "id")).toEqual([]);
+  });
+
+  it("rejects a second subscription file with the same id", async () => {
+    await copyFixture("subscription/subscription.yaml", "subscriptions/a.yaml");
+    const second = await copyFixture("subscription/subscription.yaml", "subscriptions/b.yaml");
+
+    const errors = await validateData(rootDir);
+    expect(errors.filter((error) => error.field === "id")).toEqual([
+      expect.objectContaining({
+        file: second,
+        message: expect.stringContaining('duplicate subscription id "fixture-sub"'),
+      }),
+    ]);
+  });
+
+  it("rejects a second runtime file with the same id", async () => {
+    await copyFixture("runtime/runtime.yaml", "runtimes/a.yaml");
+    const second = await copyFixture("runtime/runtime.yaml", "runtimes/b.yaml");
+
+    const errors = await validateData(rootDir);
+    expect(errors.filter((error) => error.field === "id")).toEqual([
+      expect.objectContaining({
+        file: second,
+        message: expect.stringContaining('duplicate runtime id "claude-code"'),
+      }),
+    ]);
   });
 });
