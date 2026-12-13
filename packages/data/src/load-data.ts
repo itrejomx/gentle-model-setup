@@ -53,6 +53,13 @@ interface CollectionResult<T> {
   errors: DataError[];
 }
 
+/** What a record must not share with another file of its collection: the
+ * comparison key, and the words naming it in the duplicate error. */
+interface RecordIdentity {
+  key: string;
+  label: string;
+}
+
 /**
  * Loads and validates every YAML file under `dir` as one item of a
  * collection: parses each file (containment-checked against `rootDir` by
@@ -60,14 +67,22 @@ interface CollectionResult<T> {
  * containment rules rather than re-implementing them), validates it with
  * `validate`, and collects every error instead of stopping at the first
  * one, so `loadData` can aggregate across the whole tree.
+ *
+ * When `identify` is given, a valid record whose id another file in the
+ * collection already declared is rejected too, naming both files: no
+ * schema can see across files, and a second record under the same id
+ * (a model file copied for a new version without changing its `id`)
+ * would otherwise reach the bundle twice.
  */
 function loadCollection<T>(
   rootDir: string,
   dir: string,
   validate: (doc: unknown, file: string) => DataError[],
+  identify?: (record: T) => RecordIdentity,
 ): CollectionResult<T> {
   const errors: DataError[] = [];
   const records: T[] = [];
+  const firstFileByKey = new Map<string, string>();
 
   for (const file of listYamlFilesRecursive(dir)) {
     let doc: unknown;
@@ -86,7 +101,21 @@ function loadCollection<T>(
       errors.push(...docErrors);
       continue;
     }
-    records.push(doc as T);
+    const record = doc as T;
+    if (identify !== undefined) {
+      const { key, label } = identify(record);
+      const firstFile = firstFileByKey.get(key);
+      if (firstFile !== undefined) {
+        errors.push({
+          file,
+          field: "id",
+          message: `duplicate ${label} (first declared in ${firstFile})`,
+        });
+        continue;
+      }
+      firstFileByKey.set(key, file);
+    }
+    records.push(record);
   }
 
   return { records, errors };
@@ -134,6 +163,7 @@ function assembleDataSet(rootDir: string): Assembly {
     resolvedRoot,
     join(resolvedRoot, "subscriptions"),
     validateSubscription,
+    ({ id }) => ({ key: id, label: `subscription id "${id}"` }),
   );
   errors.push(...subscriptions.errors);
 
@@ -141,6 +171,12 @@ function assembleDataSet(rootDir: string): Assembly {
     resolvedRoot,
     join(resolvedRoot, "models"),
     validateModel,
+    // A model id is unique per Subscription; the engine's prefixed id
+    // `<subscription>/<model>` relies on it.
+    ({ subscription, id }) => ({
+      key: JSON.stringify([subscription, id]),
+      label: `model id "${id}" for subscription "${subscription}"`,
+    }),
   );
   errors.push(...models.errors);
 
@@ -151,6 +187,7 @@ function assembleDataSet(rootDir: string): Assembly {
     resolvedRoot,
     join(resolvedRoot, "runtimes"),
     validateRuntime,
+    ({ id }) => ({ key: id, label: `runtime id "${id}"` }),
   );
   errors.push(...runtimes.errors);
 
